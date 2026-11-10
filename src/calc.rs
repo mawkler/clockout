@@ -280,18 +280,24 @@ pub fn minutes_left_week(
 /// offsetting shortfall from another day, in any week, net. Unlike
 /// `minutes_left_week`, this does not reset at the start of a new week:
 /// unpaid shortfall from a prior week carries forward until later surplus
-/// days pay it off. Reduced live by any surplus already worked today - so
-/// it can clear (and go negative) before the day is over, as soon as
-/// today's extra hours are enough to pay it off. Not yet having worked
-/// today's own target isn't held against you here (that's what
-/// `minutes_left_today` / `leave_time` already show); only hours worked
-/// *past* it count.
+/// days pay it off. While today is still in progress (`clocked_out_today`
+/// false), it's reduced live by any surplus already worked today - so it can
+/// clear (and go negative) before the day is over, as soon as today's extra
+/// hours are enough to pay it off - but not yet having worked today's own
+/// target isn't held against you here (that's what `minutes_left_today` /
+/// `leave_time` already show); only hours worked *past* it count. Once
+/// you've explicitly clocked out for today (`clocked_out_today` true - see
+/// the TUI's `c` / `clockout done`), today counts in full like any other
+/// elapsed day instead: its shortfall, if any, folds into the balance too,
+/// rather than waiting on some future day's surplus to retroactively settle
+/// it.
 fn time_balance_minutes(
     entries: &[TimeEntry],
     goal_periods: &[GoalPeriod],
     absences: &[Absence],
     today: NaiveDate,
     now: NaiveTime,
+    clocked_out_today: bool,
 ) -> i64 {
     let start = entries.iter().map(|e| e.date).min().unwrap_or(today);
     let mut historical = 0;
@@ -302,8 +308,13 @@ fn time_balance_minutes(
         day += Duration::days(1);
     }
     let worked_today = worked_minutes(&entries_on(entries, today), today, now);
-    let surplus_today = (worked_today - daily_target_minutes(goal_periods, absences, today)).max(0);
-    historical - surplus_today
+    let target_today = daily_target_minutes(goal_periods, absences, today);
+    let today_delta = if clocked_out_today {
+        target_today - worked_today
+    } else {
+        -(worked_today - target_today).max(0)
+    };
+    historical + today_delta
 }
 
 /// Minutes currently owed toward the time debt - see `time_balance_minutes`.
@@ -315,8 +326,17 @@ pub fn time_debt_minutes(
     absences: &[Absence],
     today: NaiveDate,
     now: NaiveTime,
+    clocked_out_today: bool,
 ) -> i64 {
-    time_balance_minutes(entries, goal_periods, absences, today, now).max(0)
+    time_balance_minutes(
+        entries,
+        goal_periods,
+        absences,
+        today,
+        now,
+        clocked_out_today,
+    )
+    .max(0)
 }
 
 /// Minutes worked beyond what's needed to clear all outstanding time debt -
@@ -330,8 +350,17 @@ pub fn time_surplus_minutes(
     absences: &[Absence],
     today: NaiveDate,
     now: NaiveTime,
+    clocked_out_today: bool,
 ) -> i64 {
-    (-time_balance_minutes(entries, goal_periods, absences, today, now)).max(0)
+    (-time_balance_minutes(
+        entries,
+        goal_periods,
+        absences,
+        today,
+        now,
+        clocked_out_today,
+    ))
+    .max(0)
 }
 
 /// Gaps between consecutive logged entries for `day`, sorted by start time.
@@ -371,7 +400,10 @@ pub fn leave_time(
     now: NaiveTime,
 ) -> NaiveTime {
     let left_today = minutes_left_today(entries, goal_periods, absences, today, now);
-    let surplus = time_surplus_minutes(entries, goal_periods, absences, today, now);
+    // Only ever called before clocking out (callers show "Clocked out at"
+    // instead once you have), so today's balance is always the live,
+    // surplus-only kind here.
+    let surplus = time_surplus_minutes(entries, goal_periods, absences, today, now, false);
     let minutes_owed = (left_today - surplus).max(0);
     leave_time_after(minutes_owed, entries, cfg, today, now)
 }
@@ -391,9 +423,17 @@ pub fn leave_time_debt(
     cfg: &Config,
     today: NaiveDate,
     now: NaiveTime,
+    clocked_out_today: bool,
 ) -> NaiveTime {
     let minutes_owed = minutes_left_today(entries, goal_periods, absences, today, now)
-        + time_debt_minutes(entries, goal_periods, absences, today, now);
+        + time_debt_minutes(
+            entries,
+            goal_periods,
+            absences,
+            today,
+            now,
+            clocked_out_today,
+        );
     leave_time_after(minutes_owed, entries, cfg, today, now)
 }
 
@@ -822,7 +862,7 @@ mod tests {
         let a = vec![absence(1, date(2026, 9, 7), Some("sick"))];
         let wednesday = date(2026, 9, 9);
         assert_eq!(
-            time_debt_minutes(&entries, &g, &a, wednesday, end_of_day()),
+            time_debt_minutes(&entries, &g, &a, wednesday, end_of_day(), false),
             0
         );
     }
@@ -899,7 +939,7 @@ mod tests {
         // (6h target instead of 8h), Friday's deficit would only be 0 -
         // this pins that it isn't.
         assert_eq!(
-            time_debt_minutes(&entries, &g, &[], today, end_of_day()),
+            time_debt_minutes(&entries, &g, &[], today, end_of_day(), false),
             180
         );
     }
@@ -985,7 +1025,10 @@ mod tests {
     fn time_debt_zero_on_first_day_of_week() {
         let g = goal_periods(40.0);
         let monday = date(2026, 9, 7);
-        assert_eq!(time_debt_minutes(&[], &g, &[], monday, end_of_day()), 0);
+        assert_eq!(
+            time_debt_minutes(&[], &g, &[], monday, end_of_day(), false),
+            0
+        );
     }
 
     #[test]
@@ -1000,7 +1043,7 @@ mod tests {
         let friday = date(2026, 9, 11);
         // Nothing worked yet today, so no surplus to offset the debt with.
         assert_eq!(
-            time_debt_minutes(&entries, &g, &[], friday, end_of_day()),
+            time_debt_minutes(&entries, &g, &[], friday, end_of_day(), false),
             150 + 100 + 75 + 170
         );
     }
@@ -1014,7 +1057,7 @@ mod tests {
         ];
         let wednesday = date(2026, 9, 9);
         assert_eq!(
-            time_debt_minutes(&entries, &g, &[], wednesday, end_of_day()),
+            time_debt_minutes(&entries, &g, &[], wednesday, end_of_day(), false),
             180
         );
     }
@@ -1028,8 +1071,68 @@ mod tests {
         ];
         let wednesday = date(2026, 9, 9);
         assert_eq!(
-            time_debt_minutes(&entries, &g, &[], wednesday, end_of_day()),
+            time_debt_minutes(&entries, &g, &[], wednesday, end_of_day(), false),
             0
+        );
+    }
+
+    #[test]
+    fn time_debt_minutes_ignores_todays_shortfall_while_still_working() {
+        let g = goal_periods(40.0); // 8h/day target
+        let entries = vec![entry(1, date(2026, 9, 7), "08:00", "13:00")]; // 5h worked so far
+        let monday = date(2026, 9, 7);
+        let now = NaiveTime::parse_from_str("13:00", "%H:%M").unwrap();
+        // Still mid-day, not clocked out: today's own 3h shortfall-so-far
+        // isn't held against you yet.
+        assert_eq!(time_debt_minutes(&entries, &g, &[], monday, now, false), 0);
+    }
+
+    #[test]
+    fn time_debt_minutes_counts_todays_shortfall_once_clocked_out() {
+        let g = goal_periods(40.0); // 8h/day target
+        let entries = vec![entry(1, date(2026, 9, 7), "08:00", "13:00")]; // 5h worked, called it quits
+        let monday = date(2026, 9, 7);
+        let now = NaiveTime::parse_from_str("13:00", "%H:%M").unwrap();
+        // Explicitly clocked out: today's 3h (180min) shortfall now counts
+        // in full, same as any other already-elapsed day.
+        assert_eq!(time_debt_minutes(&entries, &g, &[], monday, now, true), 180);
+    }
+
+    #[test]
+    fn time_debt_minutes_clocked_out_folds_todays_shortfall_onto_carried_surplus() {
+        let g = goal_periods(40.0); // 8h/day target
+        let entries = vec![
+            entry(1, date(2026, 9, 7), "08:00", "20:00"), // Mon, 12h, surplus 4h (240min)
+            entry(2, date(2026, 9, 8), "08:00", "11:00"), // Tue, 3h so far, clocking out early
+        ];
+        let tuesday = date(2026, 9, 8);
+        let now = NaiveTime::parse_from_str("11:00", "%H:%M").unwrap();
+        // Live (not clocked out): Tuesday's 5h shortfall-so-far isn't
+        // counted yet, so Monday's 4h banked surplus still shows in full.
+        assert_eq!(
+            time_surplus_minutes(&entries, &g, &[], tuesday, now, false),
+            240
+        );
+        // Clocked out for Tuesday: its 5h shortfall (300min) now comes out
+        // of Monday's 240min surplus, leaving a net 60min debt instead.
+        assert_eq!(time_debt_minutes(&entries, &g, &[], tuesday, now, true), 60);
+    }
+
+    #[test]
+    fn time_surplus_minutes_unaffected_by_clocked_out_when_already_over_target() {
+        let g = goal_periods(40.0); // 8h/day target
+        let entries = vec![entry(1, date(2026, 9, 7), "08:00", "19:00")]; // 11h, surplus 3h
+        let monday = date(2026, 9, 7);
+        let now = NaiveTime::parse_from_str("19:00", "%H:%M").unwrap();
+        // Already past today's target either way - clocking out doesn't
+        // change a day that's already in surplus.
+        assert_eq!(
+            time_surplus_minutes(&entries, &g, &[], monday, now, false),
+            180
+        );
+        assert_eq!(
+            time_surplus_minutes(&entries, &g, &[], monday, now, true),
+            180
         );
     }
 
@@ -1045,7 +1148,7 @@ mod tests {
         ];
         let wednesday = date(2026, 9, 9);
         assert_eq!(
-            time_surplus_minutes(&entries, &g, &[], wednesday, end_of_day()),
+            time_surplus_minutes(&entries, &g, &[], wednesday, end_of_day(), false),
             140
         );
     }
@@ -1055,10 +1158,10 @@ mod tests {
         let g = goal_periods(40.0);
         let entries = vec![entry(1, date(2026, 9, 7), "08:00", "13:00")]; // Mon 5h, deficit 3h
         let wednesday = date(2026, 9, 9);
-        let debt = time_debt_minutes(&entries, &g, &[], wednesday, end_of_day());
+        let debt = time_debt_minutes(&entries, &g, &[], wednesday, end_of_day(), false);
         assert!(debt > 0, "test needs outstanding debt to be meaningful");
         assert_eq!(
-            time_surplus_minutes(&entries, &g, &[], wednesday, end_of_day()),
+            time_surplus_minutes(&entries, &g, &[], wednesday, end_of_day(), false),
             0
         );
     }
@@ -1077,7 +1180,7 @@ mod tests {
         // Sunday: the whole Mon-Sat week has elapsed; nothing logged Sunday itself.
         let sunday = date(2026, 9, 13);
         assert_eq!(
-            time_debt_minutes(&entries, &g, &[], sunday, end_of_day()),
+            time_debt_minutes(&entries, &g, &[], sunday, end_of_day(), false),
             100 - 60
         );
     }
@@ -1095,7 +1198,7 @@ mod tests {
         let friday = date(2026, 9, 11);
         let now = NaiveTime::parse_from_str("18:30", "%H:%M").unwrap();
         // Paid off mid-day, well before Friday is actually over.
-        assert_eq!(time_debt_minutes(&entries, &g, &[], friday, now), 0);
+        assert_eq!(time_debt_minutes(&entries, &g, &[], friday, now, false), 0);
     }
 
     #[test]
@@ -1110,7 +1213,10 @@ mod tests {
         ];
         let friday = date(2026, 9, 11);
         let now = NaiveTime::parse_from_str("16:30", "%H:%M").unwrap();
-        assert_eq!(time_debt_minutes(&entries, &g, &[], friday, now), 150 - 30);
+        assert_eq!(
+            time_debt_minutes(&entries, &g, &[], friday, now, false),
+            150 - 30
+        );
     }
 
     #[test]
@@ -1126,11 +1232,17 @@ mod tests {
         let friday = date(2026, 9, 11);
         // Only 6h worked so far - below today's own 8h target, no surplus yet.
         let now_early = NaiveTime::parse_from_str("14:00", "%H:%M").unwrap();
-        assert_eq!(time_debt_minutes(&entries, &g, &[], friday, now_early), 150);
+        assert_eq!(
+            time_debt_minutes(&entries, &g, &[], friday, now_early, false),
+            150
+        );
         // By 18:30, 10h30m elapsed - 2h30m surplus, exactly enough to clear
         // the debt, without ever calling `clockout end`.
         let now_later = NaiveTime::parse_from_str("18:30", "%H:%M").unwrap();
-        assert_eq!(time_debt_minutes(&entries, &g, &[], friday, now_later), 0);
+        assert_eq!(
+            time_debt_minutes(&entries, &g, &[], friday, now_later, false),
+            0
+        );
     }
 
     #[test]
@@ -1148,7 +1260,7 @@ mod tests {
         // should still show.
         let monday_week2 = date(2026, 9, 7);
         assert_eq!(
-            time_debt_minutes(&entries, &g, &[], monday_week2, end_of_day()),
+            time_debt_minutes(&entries, &g, &[], monday_week2, end_of_day(), false),
             180
         );
     }
@@ -1168,7 +1280,7 @@ mod tests {
         // 180min carried over from week 1: debt is fully cleared.
         let tuesday_week2 = date(2026, 9, 8);
         assert_eq!(
-            time_debt_minutes(&entries, &g, &[], tuesday_week2, end_of_day()),
+            time_debt_minutes(&entries, &g, &[], tuesday_week2, end_of_day(), false),
             0
         );
     }
@@ -1318,7 +1430,7 @@ mod tests {
         let wednesday = date(2026, 9, 9);
         let now = NaiveTime::parse_from_str("14:00", "%H:%M").unwrap();
         assert_eq!(
-            leave_time_debt(&entries, &g, &[], &c, wednesday, now),
+            leave_time_debt(&entries, &g, &[], &c, wednesday, now, false),
             NaiveTime::parse_from_str("01:00", "%H:%M").unwrap() // wraps past midnight
         );
     }
@@ -1336,12 +1448,31 @@ mod tests {
         ];
         let tuesday = date(2026, 9, 8);
         let now = NaiveTime::parse_from_str("10:23", "%H:%M").unwrap();
-        let debt = time_debt_minutes(&entries, &g, &[], tuesday, now);
+        let debt = time_debt_minutes(&entries, &g, &[], tuesday, now, false);
         assert!(debt > 0, "test needs a nonzero debt to be meaningful");
         assert_eq!(
-            leave_time_debt(&entries, &g, &[], &c, tuesday, now),
+            leave_time_debt(&entries, &g, &[], &c, tuesday, now, false),
             leave_time(&entries, &g, &[], &c, tuesday, now) + Duration::minutes(debt)
         );
+    }
+
+    #[test]
+    fn leave_time_debt_passes_clocked_out_today_through_to_the_debt_figure() {
+        let c = cfg(0);
+        let g = goal_periods(40.0); // 8h/day target
+        let entries = vec![
+            entry(1, date(2026, 9, 7), "08:00", "20:00"), // Mon, 12h, surplus 4h (240min)
+            entry(2, date(2026, 9, 8), "08:00", "11:00"), // Tue, 3h so far, clocking out early
+        ];
+        let tuesday = date(2026, 9, 8);
+        let now = NaiveTime::parse_from_str("11:00", "%H:%M").unwrap();
+        let live = leave_time_debt(&entries, &g, &[], &c, tuesday, now, false);
+        let clocked_out = leave_time_debt(&entries, &g, &[], &c, tuesday, now, true);
+        // Clocking out folds Tuesday's so-far shortfall into the carried
+        // balance, eating into Monday's banked surplus - a real 60min debt
+        // appears on top of whatever's already projected to clear today's
+        // own target.
+        assert_eq!(clocked_out, live + Duration::minutes(60));
     }
 
     #[test]
@@ -1353,7 +1484,7 @@ mod tests {
         // today's target is exactly met (0 left) and there's no debt.
         let entries = vec![entry(1, d, "08:00", "16:00")];
         let now = NaiveTime::parse_from_str("16:00", "%H:%M").unwrap();
-        assert_eq!(leave_time_debt(&entries, &g, &[], &c, d, now), now);
+        assert_eq!(leave_time_debt(&entries, &g, &[], &c, d, now, false), now);
     }
 
     #[test]
@@ -1368,7 +1499,7 @@ mod tests {
         let now = NaiveTime::parse_from_str("10:00", "%H:%M").unwrap();
         // left_today would be 6h (8h target - 2h worked), but the 4h
         // banked from Monday's surplus knocks that down to 2h.
-        let surplus = time_surplus_minutes(&entries, &g, &[], tuesday, now);
+        let surplus = time_surplus_minutes(&entries, &g, &[], tuesday, now, false);
         assert_eq!(
             surplus, 240,
             "test needs a nonzero surplus to be meaningful"
@@ -1391,7 +1522,7 @@ mod tests {
         // Nothing worked yet today (left_today = 8h), but Monday's 8h
         // surplus fully covers it - "leave at" floors at `now` rather than
         // going negative/into the past.
-        let surplus = time_surplus_minutes(&entries, &g, &[], tuesday, now);
+        let surplus = time_surplus_minutes(&entries, &g, &[], tuesday, now, false);
         assert!(
             surplus >= 8 * 60,
             "test needs a surplus covering the whole 8h target"

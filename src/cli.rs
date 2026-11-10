@@ -533,6 +533,7 @@ fn cmd_status_inner(today: NaiveDate, just_clocked_out: bool) -> anyhow::Result<
         &data.absences,
         today,
         now,
+        just_clocked_out,
     );
     if debt > 0 {
         let clear_debt_by = calc::leave_time_debt(
@@ -542,6 +543,7 @@ fn cmd_status_inner(today: NaiveDate, just_clocked_out: bool) -> anyhow::Result<
             &cfg,
             today,
             now,
+            just_clocked_out,
         );
         println!(
             "Time debt: {} · clear by {}",
@@ -555,6 +557,7 @@ fn cmd_status_inner(today: NaiveDate, just_clocked_out: bool) -> anyhow::Result<
             &data.absences,
             today,
             now,
+            just_clocked_out,
         );
         if surplus > 0 {
             println!(

@@ -745,6 +745,7 @@ impl App {
             &self.absences,
             today,
             now,
+            true,
         );
         let tail = if debt > 0 {
             format!(", time debt {}", calc::format_hm(debt))
@@ -755,6 +756,7 @@ impl App {
                 &self.absences,
                 today,
                 now,
+                true,
             );
             if surplus > 0 {
                 format!(", -{} debt", calc::format_hm(surplus))
@@ -1285,12 +1287,14 @@ fn draw(f: &mut Frame, app: &App) {
 
 fn draw_dashboard(f: &mut Frame, app: &App) {
     let now = Local::now().time();
+    let clocked_out_today = app.clocked_out_on == Some(app.today());
     let debt = calc::time_debt_minutes(
         &app.entries,
         &app.goal_periods,
         &app.absences,
         app.today(),
         now,
+        clocked_out_today,
     );
     let surplus = calc::time_surplus_minutes(
         &app.entries,
@@ -1298,6 +1302,7 @@ fn draw_dashboard(f: &mut Frame, app: &App) {
         &app.absences,
         app.today(),
         now,
+        clocked_out_today,
     );
     // A partial (time-interval) absence today gets its own stats line -
     // a whole-day one doesn't need it, already covered by the header's
@@ -1412,6 +1417,7 @@ fn draw_stats(f: &mut Frame, app: &App, area: Rect, debt: i64, surplus: i64) {
         &app.config,
         today,
         now,
+        app.clocked_out_on == Some(today),
     );
 
     let label = Style::default().fg(LABEL);
