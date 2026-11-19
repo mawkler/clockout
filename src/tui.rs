@@ -1510,6 +1510,8 @@ enum DayItem<'a> {
 /// selection within this list, for e/d.
 fn draw_day_entries(f: &mut Frame, app: &App, area: Rect) {
     let day = app.focused_day;
+    let today = app.today();
+    let now = Local::now().time();
     let entries = calc::entries_on(&app.entries, day);
     let gaps = calc::today_gaps(&app.entries, day);
 
@@ -1564,15 +1566,27 @@ fn draw_day_entries(f: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Style::default().add_modifier(Modifier::BOLD)
                 };
-                items.push(ListItem::new(Span::styled(
-                    format!("{}-{}", e.start.format("%H:%M"), calc::format_end(e.end)),
-                    range_style,
-                )));
+                // Padded so the durations line up whether the end is
+                // "HH:MM" or the still-open "…".
+                let range = format!("{}-{}", e.start.format("%H:%M"), calc::format_end(e.end));
+                let minutes = calc::entry_minutes(e, today, now);
+                items.push(ListItem::new(Line::from(vec![
+                    Span::styled(format!("{range:<11}"), range_style),
+                    Span::styled(
+                        format!("  {}", calc::format_hm(minutes)),
+                        Style::default().fg(MUTED),
+                    ),
+                ])));
             }
             DayItem::Gap(start, end) => {
                 items.push(ListItem::new(Span::styled(
-                    format!("{}-{} (break)", start.format("%H:%M"), end.format("%H:%M")),
-                    Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                    format!(
+                        "{}-{}  {} (break)",
+                        start.format("%H:%M"),
+                        end.format("%H:%M"),
+                        calc::format_hm((*end - *start).num_minutes())
+                    ),
+                    Style::default().fg(MUTED),
                 )));
             }
         }
