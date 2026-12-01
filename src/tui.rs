@@ -916,11 +916,7 @@ impl App {
                 end,
                 reason: reason.clone(),
             };
-            let end_of_day = NaiveTime::from_hms_opt(23, 59, 59).unwrap();
-            if calc::entries_on(&data.entries, date)
-                .iter()
-                .any(|e| calc::absence_blocks(&candidate, e.start, e.end.unwrap_or(end_of_day)))
-            {
+            if calc::absence_overlaps_entries(&data.entries, &candidate) {
                 anyhow::bail!("{date} already has logged entries in that range");
             }
             if let Some(id) = editing_id {
@@ -1537,22 +1533,32 @@ fn draw_day_entries(f: &mut Frame, app: &App, area: Rect) {
             select_index = Some(items.len());
         }
         selectable_count += 1;
-        let range = match (a.start, a.end) {
-            (Some(s), Some(e)) => format!(" {}-{}", s.format("%H:%M"), e.format("%H:%M")),
-            _ => String::new(),
-        };
         let tail = a
             .reason
             .as_deref()
             .map(|r| format!(" ({r})"))
             .unwrap_or_default();
-        items.push(ListItem::new(Span::styled(
-            format!("Absent{range}{tail}"),
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::ITALIC),
-        )));
+        let absence_style = Style::default()
+            .fg(ACCENT)
+            .add_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::ITALIC);
+        // A partial absence lines up with the entry rows below it: range,
+        // duration, then the label. A whole-day one has neither.
+        let line = match (a.start, a.end) {
+            (Some(s), Some(e)) => {
+                let range = format!("{}-{}", s.format("%H:%M"), e.format("%H:%M"));
+                Line::from(vec![
+                    Span::styled(format!("{range:<11}"), absence_style),
+                    Span::styled(
+                        format!("  {}", calc::format_hm((e - s).num_minutes())),
+                        Style::default().fg(MUTED),
+                    ),
+                    Span::styled(format!(" Absent{tail}"), absence_style),
+                ])
+            }
+            _ => Line::from(Span::styled(format!("Absent{tail}"), absence_style)),
+        };
+        items.push(ListItem::new(line));
     }
     for item in &combined {
         match item {

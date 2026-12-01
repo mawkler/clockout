@@ -151,8 +151,11 @@ pub enum GoalCommand {
 
 #[derive(Subcommand)]
 pub enum AbsenceCommand {
-    /// Mark a day absent, e.g. `clockout absence add --day yesterday --reason sick`
+    /// Mark a day absent, e.g. `clockout absence add --day yesterday --reason sick`,
+    /// or just part of it, e.g. `clockout absence add 13:00-15:00 --reason doctor`
     Add {
+        /// Time range, e.g. "13:00-15:00" (default: the whole day)
+        range: Option<String>,
         /// Relative day: "today" or "yesterday" (default: today)
         #[arg(long, conflicts_with = "date")]
         day: Option<String>,
@@ -169,6 +172,12 @@ pub enum AbsenceCommand {
         id: u64,
         #[arg(long)]
         date: Option<NaiveDate>,
+        /// Make it cover just this time range, e.g. "13:00-15:00"
+        #[arg(long, conflicts_with = "whole_day")]
+        range: Option<String>,
+        /// Make it cover the whole day instead of a time range
+        #[arg(long)]
+        whole_day: bool,
         #[arg(long)]
         reason: Option<String>,
     },
@@ -823,44 +832,76 @@ fn cmd_goal_delete(id: u64) -> anyhow::Result<()> {
 
 fn cmd_absence(action: AbsenceCommand, today: NaiveDate) -> anyhow::Result<()> {
     match action {
-        AbsenceCommand::Add { day, date, reason } => cmd_absence_add(day, date, reason, today),
+        AbsenceCommand::Add {
+            range,
+            day,
+            date,
+            reason,
+        } => cmd_absence_add(range, day, date, reason, today),
         AbsenceCommand::List => cmd_absence_list(),
-        AbsenceCommand::Edit { id, date, reason } => cmd_absence_edit(id, date, reason),
+        AbsenceCommand::Edit {
+            id,
+            date,
+            range,
+            whole_day,
+            reason,
+        } => cmd_absence_edit(id, date, range, whole_day, reason),
         AbsenceCommand::Delete { id } => cmd_absence_delete(id),
     }
 }
 
+/// "DATE[ START-END][ (REASON)]", shared by `absence add`/`list`/`edit`.
+fn absence_summary(a: &Absence) -> String {
+    let range = match (a.start, a.end) {
+        (Some(s), Some(e)) => format!(" {}-{}", s.format("%H:%M"), e.format("%H:%M")),
+        _ => String::new(),
+    };
+    let tail = a
+        .reason
+        .as_deref()
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
+    format!("{}{range}{tail}", a.date)
+}
+
 fn cmd_absence_add(
+    range: Option<String>,
     day: Option<String>,
     date: Option<NaiveDate>,
     reason: Option<String>,
     today: NaiveDate,
 ) -> anyhow::Result<()> {
     let absence_date = resolve_date(&day, &date, today).map_err(|e| anyhow::anyhow!(e))?;
+    let (start, end) = match range {
+        Some(r) => {
+            let (start, end) = parse::parse_range(&r).map_err(|e| anyhow::anyhow!(e))?;
+            (Some(start), Some(end))
+        }
+        None => (None, None),
+    };
     let absence = storage::with_entries(|data| {
         if calc::absence_date_conflicts(&data.absences, absence_date, None) {
             anyhow::bail!("{absence_date} is already marked absent");
         }
-        if !calc::entries_on(&data.entries, absence_date).is_empty() {
-            anyhow::bail!("{absence_date} already has logged entries");
-        }
         let absence = Absence {
             id: data.next_id,
             date: absence_date,
-            start: None,
-            end: None,
+            start,
+            end,
             reason,
         };
+        if calc::absence_overlaps_entries(&data.entries, &absence) {
+            anyhow::bail!("{absence_date} already has logged entries in that range");
+        }
         data.next_id += 1;
         data.absences.push(absence.clone());
         Ok(absence)
     })?;
-    let tail = absence
-        .reason
-        .as_deref()
-        .map(|r| format!(" ({r})"))
-        .unwrap_or_default();
-    println!("marked absent #{}: {}{tail}", absence.id, absence.date);
+    println!(
+        "marked absent #{}: {}",
+        absence.id,
+        absence_summary(&absence)
+    );
     Ok(())
 }
 
@@ -873,16 +914,7 @@ fn cmd_absence_list() -> anyhow::Result<()> {
         return Ok(());
     }
     for a in absences {
-        let range = match (a.start, a.end) {
-            (Some(s), Some(e)) => format!(" {}-{}", s.format("%H:%M"), e.format("%H:%M")),
-            _ => String::new(),
-        };
-        let tail = a
-            .reason
-            .as_deref()
-            .map(|r| format!(" ({r})"))
-            .unwrap_or_default();
-        println!("#{:<4} {}{range}{tail}", a.id, a.date);
+        println!("#{:<4} {}", a.id, absence_summary(a));
     }
     Ok(())
 }
@@ -890,8 +922,14 @@ fn cmd_absence_list() -> anyhow::Result<()> {
 fn cmd_absence_edit(
     id: u64,
     date: Option<NaiveDate>,
+    range: Option<String>,
+    whole_day: bool,
     reason: Option<String>,
 ) -> anyhow::Result<()> {
+    let range = range
+        .map(|r| parse::parse_range(&r))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!(e))?;
     let updated = storage::with_entries(|data| {
         let idx = data
             .absences
@@ -903,6 +941,14 @@ fn cmd_absence_edit(
         if let Some(date) = date {
             updated.date = date;
         }
+        if let Some((start, end)) = range {
+            updated.start = Some(start);
+            updated.end = Some(end);
+        }
+        if whole_day {
+            updated.start = None;
+            updated.end = None;
+        }
         if let Some(reason) = reason {
             updated.reason = Some(reason);
         }
@@ -910,19 +956,18 @@ fn cmd_absence_edit(
         if calc::absence_date_conflicts(&data.absences, updated.date, Some(id)) {
             anyhow::bail!("{} is already marked absent", updated.date);
         }
-        if !calc::entries_on(&data.entries, updated.date).is_empty() {
-            anyhow::bail!("{} already has logged entries", updated.date);
+        if calc::absence_overlaps_entries(&data.entries, &updated) {
+            anyhow::bail!("{} already has logged entries in that range", updated.date);
         }
 
         data.absences[idx] = updated.clone();
         Ok(updated)
     })?;
-    let tail = updated
-        .reason
-        .as_deref()
-        .map(|r| format!(" ({r})"))
-        .unwrap_or_default();
-    println!("updated absence #{}: {}{tail}", updated.id, updated.date);
+    println!(
+        "updated absence #{}: {}",
+        updated.id,
+        absence_summary(&updated)
+    );
     Ok(())
 }
 

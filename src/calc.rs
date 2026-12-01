@@ -102,6 +102,16 @@ pub fn absence_blocks(absence: &Absence, start: NaiveTime, end: NaiveTime) -> bo
     }
 }
 
+/// True if any entry on `absence`'s date overlaps the time it blocks (see
+/// `absence_blocks`). An open entry counts as running through the end of
+/// the day. Shared by the CLI's `absence add`/`edit` and the TUI's form.
+pub fn absence_overlaps_entries(entries: &[TimeEntry], absence: &Absence) -> bool {
+    let end_of_day = NaiveTime::from_hms_opt(23, 59, 59).unwrap();
+    entries_on(entries, absence.date)
+        .iter()
+        .any(|e| absence_blocks(absence, e.start, e.end.unwrap_or(end_of_day)))
+}
+
 pub fn daily_target_minutes(
     goal_periods: &[GoalPeriod],
     absences: &[Absence],
@@ -851,6 +861,25 @@ mod tests {
             None,
         )];
         assert_eq!(daily_target_minutes(&g, &a, date(2026, 10, 12)), 0);
+    }
+
+    #[test]
+    fn absence_overlaps_entries_only_within_its_interval() {
+        let d = date(2026, 9, 7);
+        let entries = vec![entry(1, d, "08:00", "12:00")];
+        let afternoon = absence_interval(2, d, "13:00", "15:00", None);
+        let late_morning = absence_interval(3, d, "11:00", "13:00", None);
+        assert!(!absence_overlaps_entries(&entries, &afternoon));
+        assert!(absence_overlaps_entries(&entries, &late_morning));
+        assert!(absence_overlaps_entries(&entries, &absence(4, d, None)));
+    }
+
+    #[test]
+    fn absence_overlaps_entries_treats_open_entry_as_running_to_end_of_day() {
+        let d = date(2026, 9, 7);
+        let entries = vec![open(1, d, "08:00")];
+        let afternoon = absence_interval(2, d, "15:00", "17:00", None);
+        assert!(absence_overlaps_entries(&entries, &afternoon));
     }
 
     #[test]
