@@ -415,7 +415,7 @@ pub fn leave_time(
     // surplus-only kind here.
     let surplus = time_surplus_minutes(entries, goal_periods, absences, today, now, false);
     let minutes_owed = (left_today - surplus).max(0);
-    leave_time_after(minutes_owed, entries, cfg, today, now)
+    leave_time_after(minutes_owed, entries, absences, cfg, today, now)
 }
 
 /// Clock time you'd need to work until today to pay off the current time
@@ -444,22 +444,55 @@ pub fn leave_time_debt(
             now,
             clocked_out_today,
         );
-    leave_time_after(minutes_owed, entries, cfg, today, now)
+    leave_time_after(minutes_owed, entries, absences, cfg, today, now)
 }
 
 fn leave_time_after(
     minutes_owed: i64,
     entries: &[TimeEntry],
+    absences: &[Absence],
     cfg: &Config,
     today: NaiveDate,
     now: NaiveTime,
 ) -> NaiveTime {
-    let projected_break = if today_gaps(entries, today).is_empty() {
-        cfg.estimated_lunch_break_minutes as i64
-    } else {
+    let projected_break = if has_logged_break(entries, absences, today) {
         0
+    } else {
+        cfg.estimated_lunch_break_minutes as i64
     };
     now + Duration::minutes(minutes_owed + projected_break)
+}
+
+/// True if `today` already has a break between logged blocks: a gap between
+/// two entries (`today_gaps`), or between a partial absence and the entry
+/// nearest it on either side - e.g. absent all morning, lunch, then working
+/// the afternoon. An absence running straight into an entry isn't a break.
+fn has_logged_break(entries: &[TimeEntry], absences: &[Absence], today: NaiveDate) -> bool {
+    if !today_gaps(entries, today).is_empty() {
+        return true;
+    }
+    let Some(Absence {
+        start: Some(a_start),
+        end: Some(a_end),
+        ..
+    }) = absence_on(absences, today)
+    else {
+        return false;
+    };
+    let day_entries = entries_on(entries, today);
+    let gap_before = day_entries
+        .iter()
+        .filter_map(|e| e.end)
+        .filter(|end| end <= a_start)
+        .max()
+        .is_some_and(|end| end < *a_start);
+    let gap_after = day_entries
+        .iter()
+        .map(|e| e.start)
+        .filter(|start| start >= a_end)
+        .min()
+        .is_some_and(|start| start > *a_end);
+    gap_before || gap_after
 }
 
 /// True if two entries on the same day overlap. Adjacency (a.end == b.start)
@@ -1514,6 +1547,38 @@ mod tests {
         let entries = vec![entry(1, d, "08:00", "16:00")];
         let now = NaiveTime::parse_from_str("16:00", "%H:%M").unwrap();
         assert_eq!(leave_time_debt(&entries, &g, &[], &c, d, now, false), now);
+    }
+
+    #[test]
+    fn leave_time_counts_gap_after_partial_absence_as_the_lunch_break() {
+        let c = cfg(30);
+        let g = goal_periods(40.0); // 8h/day target
+        let d = date(2026, 9, 7);
+        // Absent all morning, lunch 11:30-12:00, then working since 12:00.
+        let a = vec![absence_interval(1, d, "08:00", "11:30", Some("doctor"))];
+        let entries = vec![open(2, d, "12:00")];
+        let now = NaiveTime::parse_from_str("13:00", "%H:%M").unwrap();
+        // 8h - 3h30m absent = 4h30m target, 1h worked: 3h30m left, with no
+        // lunch estimate on top since it's already been taken.
+        assert_eq!(
+            leave_time(&entries, &g, &a, &c, d, now),
+            NaiveTime::parse_from_str("16:30", "%H:%M").unwrap()
+        );
+    }
+
+    #[test]
+    fn leave_time_still_estimates_lunch_when_partial_absence_runs_into_work() {
+        let c = cfg(30);
+        let g = goal_periods(40.0); // 8h/day target
+        let d = date(2026, 9, 7);
+        let a = vec![absence_interval(1, d, "08:00", "12:00", None)];
+        let entries = vec![open(2, d, "12:00")];
+        let now = NaiveTime::parse_from_str("13:00", "%H:%M").unwrap();
+        // 4h target, 1h worked: 3h left, plus the 30min lunch estimate.
+        assert_eq!(
+            leave_time(&entries, &g, &a, &c, d, now),
+            NaiveTime::parse_from_str("16:30", "%H:%M").unwrap()
+        );
     }
 
     #[test]
