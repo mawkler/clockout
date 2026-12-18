@@ -50,6 +50,7 @@
               clippy
               rustfmt
               rust-analyzer
+              just
             ];
           };
         }
