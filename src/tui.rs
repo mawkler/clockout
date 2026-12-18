@@ -31,11 +31,11 @@ const SUCCESS: Color = Color::Green;
 /// cleared and the key-hint line reappears underneath.
 const STATUS_DURATION: Duration = Duration::from_secs(2);
 
-fn gray_block(title: impl Into<String>) -> Block<'static> {
+fn gray_block(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(BORDER))
-        .title(title.into())
+        .title(title)
 }
 
 enum Mode {
@@ -1490,8 +1490,10 @@ fn draw_week_diagram(f: &mut Frame, app: &App, area: Rect) {
     // Matches Block::inner() for a plain Borders::ALL block: 1 column each side.
     let inner_width = area.width.saturating_sub(2);
     let (week_start, _) = calc::week_bounds(app.today());
-    let lines = week_lines(app, week_start, inner_width);
-    let p = Paragraph::new(lines).block(gray_block(" This week "));
+    let window = day_window(&app.entries, &app.absences, week_start, Local::now().time());
+    let lines = week_lines(app, week_start, window, inner_width);
+    let title = hour_title(" This week ", window, inner_width);
+    let p = Paragraph::new(lines).block(gray_block(title));
     f.render_widget(p, area);
 }
 
@@ -1637,10 +1639,14 @@ fn draw_day_entries(f: &mut Frame, app: &App, area: Rect) {
 /// the same time-of-day scale so they're visually comparable). Used both
 /// for the dashboard's always-current-week diagram and the history view's
 /// preview of whichever week is selected there.
-fn week_lines(app: &App, week_start: NaiveDate, inner_width: u16) -> Vec<Line<'static>> {
+fn week_lines(
+    app: &App,
+    week_start: NaiveDate,
+    window: (NaiveTime, NaiveTime),
+    inner_width: u16,
+) -> Vec<Line<'static>> {
     let today = app.today();
     let now = Local::now().time();
-    let (window_start, window_end) = day_window(&app.entries, week_start, now);
 
     app.days_in_week(week_start)
         .into_iter()
@@ -1649,10 +1655,10 @@ fn week_lines(app: &App, week_start: NaiveDate, inner_width: u16) -> Vec<Line<'s
             let total = calc::worked_minutes(&day_entries, today, now);
             let absence = calc::absence_on(&app.absences, day);
             let prefix = format!("{:<9} {:>7}  ", day.format("%A"), calc::format_hm(total));
-            let bar_width = inner_width.saturating_sub(prefix.chars().count() as u16);
+            let bar_width = inner_width.saturating_sub(WEEK_PREFIX_WIDTH);
             let cells = day_bar(
                 &day_entries,
-                (window_start, window_end),
+                window,
                 bar_width as usize,
                 day,
                 today,
@@ -1685,33 +1691,64 @@ fn week_lines(app: &App, week_start: NaiveDate, inner_width: u16) -> Vec<Line<'s
         .collect()
 }
 
-/// The shared time-of-day window used to draw week-view bars: a sensible
-/// default workday, widened to cover any entry that falls outside it (and,
-/// if a block is still open, up to now so its in-progress span is visible).
+/// The shared time-of-day window used to draw week-view bars: a default
+/// 08-17 workday, widened to cover any entry or partial absence that falls
+/// outside it (and, if a block is still open, up to now so its in-progress
+/// span is visible).
 fn day_window(
     entries: &[TimeEntry],
+    absences: &[Absence],
     week_start: NaiveDate,
     now: NaiveTime,
 ) -> (NaiveTime, NaiveTime) {
-    let default_start = NaiveTime::from_hms_opt(6, 0, 0).unwrap();
-    let default_end = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let week_entries = calc::entries_in_week(entries, week_start);
-    let start = week_entries
+    let default_start = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+    let default_end = NaiveTime::from_hms_opt(17, 0, 0).unwrap();
+    let (_, week_end) = calc::week_bounds(week_start);
+    let entry_spans = calc::entries_in_week(entries, week_start)
+        .into_iter()
+        .map(|e| (e.start, e.end.unwrap_or(now)));
+    let absence_spans = absences
         .iter()
-        .map(|e| e.start)
-        .min()
-        .unwrap_or(default_start)
-        .min(default_start);
-    let mut end = week_entries
-        .iter()
-        .filter_map(|e| e.end)
-        .max()
-        .unwrap_or(default_end)
-        .max(default_end);
-    if week_entries.iter().any(|e| e.end.is_none()) {
-        end = end.max(now);
+        .filter(|a| (week_start..=week_end).contains(&a.date))
+        .filter_map(|a| a.start.zip(a.end));
+    entry_spans
+        .chain(absence_spans)
+        .fold((default_start, default_end), |(start, end), (s, e)| {
+            (start.min(s), end.max(e))
+        })
+}
+
+/// Width of `week_lines`' "Wednesday   7h30m  " prefix, before each bar.
+const WEEK_PREFIX_WIDTH: u16 = 19;
+
+/// The week diagram's top border: `title`, then each whole hour of `window`
+/// labelled above the bar column it starts in. An hour whose label would
+/// touch the title or the previous label is skipped, so a cramped bar gets
+/// every other hour (or fewer) instead.
+fn hour_title(title: &str, window: (NaiveTime, NaiveTime), inner_width: u16) -> Line<'static> {
+    let (start, end) = window;
+    let total = (end - start).num_minutes().max(1);
+    let bar_width = inner_width.saturating_sub(WEEK_PREFIX_WIDTH) as i64;
+    let mut spans = vec![Span::raw(title.to_string())];
+    let mut next_free = title.chars().count();
+    for hour in 0..24 {
+        let offset = (NaiveTime::from_hms_opt(hour, 0, 0).unwrap() - start).num_minutes();
+        if !(0..=total).contains(&offset) {
+            continue;
+        }
+        let col = WEEK_PREFIX_WIDTH as usize + (offset * bar_width / total) as usize;
+        let label = format!("{hour:02}");
+        if col <= next_free || col + label.len() > inner_width as usize {
+            continue;
+        }
+        spans.push(Span::styled(
+            "─".repeat(col - next_free),
+            Style::default().fg(BORDER),
+        ));
+        spans.push(Span::styled(label, Style::default().fg(MUTED)));
+        next_free = col + 2;
     }
-    (start, end)
+    Line::from(spans)
 }
 
 /// Glyphs for the trailing edge of an open block's elapsed span, ending
@@ -2336,7 +2373,13 @@ fn draw_history_preview(f: &mut Frame, app: &App, area: Rect, rows: &[calc::Week
         return;
     };
     let inner_width = area.width.saturating_sub(2);
-    let lines = week_lines(app, row.week_start, inner_width);
+    let window = day_window(
+        &app.entries,
+        &app.absences,
+        row.week_start,
+        Local::now().time(),
+    );
+    let lines = week_lines(app, row.week_start, window, inner_width);
     let (_, week_end) = calc::week_bounds(row.week_start);
     let title = format!(
         " W{:02} ({} - {}) ",
@@ -2344,7 +2387,7 @@ fn draw_history_preview(f: &mut Frame, app: &App, area: Rect, rows: &[calc::Week
         row.week_start.format("%b %d"),
         week_end.format("%b %d")
     );
-    let p = Paragraph::new(lines).block(gray_block(title));
+    let p = Paragraph::new(lines).block(gray_block(hour_title(&title, window, inner_width)));
     f.render_widget(p, area);
 }
 
@@ -2476,4 +2519,42 @@ fn draw_goals_footer(f: &mut Frame, app: &App, area: Rect) {
         ("r", "reload"),
     ]));
     f.render_widget(p, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: &str) -> NaiveTime {
+        NaiveTime::parse_from_str(s, "%H:%M").unwrap()
+    }
+
+    fn text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn hour_title_labels_each_hour_above_its_bar_column() {
+        // 4h over a 40-column bar: 10 columns per hour. 12 would land on the
+        // right border, so it's left out.
+        let line = hour_title(" T ", (t("08:00"), t("12:00")), WEEK_PREFIX_WIDTH + 40);
+        let dashes = |n| "─".repeat(n);
+        assert_eq!(
+            text(&line),
+            format!(
+                " T {}08{}09{}10{}11",
+                dashes(16),
+                dashes(8),
+                dashes(8),
+                dashes(8)
+            )
+        );
+    }
+
+    #[test]
+    fn hour_title_skips_labels_that_would_touch() {
+        // 2 columns per hour: only every other hour fits.
+        let line = hour_title(" T ", (t("08:00"), t("12:00")), WEEK_PREFIX_WIDTH + 8);
+        assert_eq!(text(&line), format!(" T {}08──10", "─".repeat(16)));
+    }
 }
