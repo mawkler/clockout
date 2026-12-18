@@ -1311,7 +1311,7 @@ fn draw_dashboard(f: &mut Frame, app: &App) {
         .constraints([
             Constraint::Length(3),
             Constraint::Length(stats_height),
-            Constraint::Length(9),
+            Constraint::Length(app.week_days().len() as u16 + 2),
             Constraint::Min(3),
             Constraint::Length(1),
         ])
@@ -2289,7 +2289,7 @@ fn draw_history_screen(f: &mut Frame, app: &App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),
-            Constraint::Length(9),
+            Constraint::Length(app.week_days().len() as u16 + 2),
             Constraint::Length(1),
         ])
         .split(f.area());
