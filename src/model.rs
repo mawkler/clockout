@@ -20,7 +20,7 @@ pub struct TimeEntry {
 /// One era of the weekly-hours goal: `weekly_goal_hours` applies from
 /// `effective_from` (inclusive) until the next period's `effective_from`,
 /// or indefinitely if it's the latest one. See `calc::goal_hours_for`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalPeriod {
     pub id: u64,
     pub effective_from: NaiveDate,
@@ -33,7 +33,7 @@ pub struct GoalPeriod {
 /// is reduced by that duration instead of zeroed - see
 /// `calc::daily_target_minutes`/`calc::absence_blocks`. Both `None` means
 /// the whole day is absent, which is also the default when adding one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Absence {
     pub id: u64,
     pub date: NaiveDate,
@@ -53,7 +53,7 @@ pub struct Absence {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntriesFile {
     pub version: u32,
     pub next_id: u64,

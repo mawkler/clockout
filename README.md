@@ -34,6 +34,8 @@ Commands:
   history  Show weekly totals, one week per row and one day per column
   edit     Edit an existing entry by id
   delete   Delete an entry by id
+  undo     Undo the last change, whether made with the CLI or the TUI
+  redo     Redo the last undone change
   goal     Manage the weekly-hours goal over time
   absence  Record absences (sick days, vacation, etc.) that don't accrue time debt
   help     Print this message or the help of the given subcommand(s)

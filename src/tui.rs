@@ -139,6 +139,9 @@ struct App {
     /// closed. Cleared by any further change to logged time, and lost on
     /// restart (same as any other in-memory UI state).
     clocked_out_on: Option<NaiveDate>,
+    /// Whether that clock-out closed a block, i.e. left a change on disk
+    /// for `undo` to take back along with it.
+    clock_out_closed_block: bool,
     config: Config,
     /// The day whose entries show in the entries panel and whose row is
     /// marked in the week diagram. Defaults to today; moved with j/k while
@@ -174,6 +177,7 @@ impl App {
             goal_periods: data.goal_periods,
             absences: data.absences,
             clocked_out_on: None,
+            clock_out_closed_block: false,
             config,
             focused_day: Local::now().date_naive(),
             focus_pane: Pane::Entries,
@@ -709,6 +713,31 @@ impl App {
         Ok(())
     }
 
+    /// Takes back the last change (see `storage::undo`), and today's
+    /// clock-out with it. A clock-out that closed no block never reached the
+    /// disk, so that one is taken back on its own.
+    fn undo(&mut self) -> Result<()> {
+        if self.clocked_out_on == Some(self.today()) && !self.clock_out_closed_block {
+            self.clocked_out_on = None;
+            self.set_status(StatusKind::Info, "removed clock-out");
+            return Ok(());
+        }
+        self.show_restore(storage::undo())
+    }
+
+    /// Shows what `storage::undo`/`redo` did, or why it couldn't.
+    fn show_restore(&mut self, result: Result<String>) -> Result<()> {
+        match result {
+            Ok(done) => {
+                self.reload()?;
+                self.clocked_out_on = None;
+                self.set_status(StatusKind::Info, done);
+            }
+            Err(e) => self.set_status(StatusKind::Error, e.to_string()),
+        }
+        Ok(())
+    }
+
     /// "I'm done for the day": closes the open block at `now` (if any -
     /// a no-op otherwise, not an error), marks today as explicitly clocked
     /// out in memory only (`App::clocked_out_on`, which drives the
@@ -725,14 +754,17 @@ impl App {
             ),
             None => Local::now().time(),
         };
-        match close_open_block(now) {
-            Ok(Some((entries, _start))) => self.entries = entries,
-            Ok(None) => {}
+        self.clock_out_closed_block = match close_open_block(now) {
+            Ok(Some((entries, _start))) => {
+                self.entries = entries;
+                true
+            }
+            Ok(None) => false,
             Err(e) => {
                 self.set_status(StatusKind::Error, e.to_string());
                 return Ok(());
             }
-        }
+        };
 
         let today = self.today();
         self.clocked_out_on = Some(today);
@@ -1134,6 +1166,8 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                 KeyCode::Char('c') => app.clock_out()?,
                 KeyCode::Char('e') if app.focus_pane == Pane::Entries => app.open_edit(),
                 KeyCode::Char('d') if app.focus_pane == Pane::Entries => app.request_delete(),
+                KeyCode::Char('u') => app.undo()?,
+                KeyCode::Char('U') => app.show_restore(storage::redo())?,
                 KeyCode::Char('r') => app.reload()?,
                 KeyCode::Char('h') => app.screen = Screen::History,
                 // The submenu's own keys (currently just 'g' for Goals)
@@ -1957,6 +1991,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("c", "clock out"),
                 ("e", "edit"),
                 ("d", "delete"),
+                ("u/U", "undo/redo"),
                 ("Tab", "switch pane"),
                 ("j/k", "move"),
                 ("h", "history"),

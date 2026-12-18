@@ -115,6 +115,10 @@ pub enum Command {
     },
     /// Delete an entry by id
     Delete { id: u64 },
+    /// Undo the last change, whether made with the CLI or the TUI
+    Undo,
+    /// Redo the last undone change
+    Redo,
     /// Manage the weekly-hours goal over time
     Goal {
         #[command(subcommand)]
@@ -212,6 +216,8 @@ pub fn run(command: Command) -> anyhow::Result<()> {
         Command::History => cmd_history(today),
         Command::Edit { id, range, date } => cmd_edit(id, range, date),
         Command::Delete { id } => cmd_delete(id),
+        Command::Undo => storage::undo().map(|done| println!("{done}")),
+        Command::Redo => storage::redo().map(|done| println!("{done}")),
         Command::Goal { action } => cmd_goal(action, today),
         Command::Absence { action } => cmd_absence(action, today),
     }
@@ -850,20 +856,6 @@ fn cmd_absence(action: AbsenceCommand, today: NaiveDate) -> anyhow::Result<()> {
     }
 }
 
-/// "DATE[ START-END][ (REASON)]", shared by `absence add`/`list`/`edit`.
-fn absence_summary(a: &Absence) -> String {
-    let range = match (a.start, a.end) {
-        (Some(s), Some(e)) => format!(" {}-{}", s.format("%H:%M"), e.format("%H:%M")),
-        _ => String::new(),
-    };
-    let tail = a
-        .reason
-        .as_deref()
-        .map(|r| format!(" ({r})"))
-        .unwrap_or_default();
-    format!("{}{range}{tail}", a.date)
-}
-
 fn cmd_absence_add(
     range: Option<String>,
     day: Option<String>,
@@ -900,7 +892,7 @@ fn cmd_absence_add(
     println!(
         "marked absent #{}: {}",
         absence.id,
-        absence_summary(&absence)
+        calc::absence_summary(&absence)
     );
     Ok(())
 }
@@ -914,7 +906,7 @@ fn cmd_absence_list() -> anyhow::Result<()> {
         return Ok(());
     }
     for a in absences {
-        println!("#{:<4} {}", a.id, absence_summary(a));
+        println!("#{:<4} {}", a.id, calc::absence_summary(a));
     }
     Ok(())
 }
@@ -966,7 +958,7 @@ fn cmd_absence_edit(
     println!(
         "updated absence #{}: {}",
         updated.id,
-        absence_summary(&updated)
+        calc::absence_summary(&updated)
     );
     Ok(())
 }

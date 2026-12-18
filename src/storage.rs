@@ -2,9 +2,14 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use chrono::Local;
 use directories::ProjectDirs;
 
+use crate::calc;
 use crate::model::{Config, EntriesFile};
+
+/// How many changes back `undo` can go.
+const UNDO_LIMIT: usize = 100;
 
 fn project_dirs() -> Result<ProjectDirs> {
     ProjectDirs::from("", "", "clockout").context("could not determine home directory")
@@ -20,6 +25,14 @@ pub fn data_path() -> Result<PathBuf> {
 
 fn entries_lock_path() -> Result<PathBuf> {
     Ok(project_dirs()?.data_dir().join("entries.lock"))
+}
+
+fn undo_dir() -> Result<PathBuf> {
+    Ok(project_dirs()?.data_dir().join("undo"))
+}
+
+fn redo_dir() -> Result<PathBuf> {
+    Ok(project_dirs()?.data_dir().join("redo"))
 }
 
 /// Holds an exclusive OS advisory lock on `entries.lock` for as long as it
@@ -119,12 +132,85 @@ pub fn load_entries() -> Result<EntriesFile> {
 /// Runs `f` against the current entries under an exclusive lock, then
 /// persists whatever `f` did - all as one transaction, so a concurrent CLI
 /// or TUI invocation can't read stale data or clobber this write. Nothing is
-/// saved if `f` returns `Err`.
+/// saved if `f` returns `Err` or changes nothing; a change can be taken
+/// back with `undo`, which can in turn be taken back with `redo`.
 pub fn with_entries<T>(f: impl FnOnce(&mut EntriesFile) -> Result<T>) -> Result<T> {
     let path = data_path()?;
     let _lock = lock_entries()?;
     let mut data = read_or_init_entries(&path)?;
+    let before = data.clone();
     let result = f(&mut data)?;
-    write_entries(&path, &data)?;
+    if data != before {
+        push_snapshot(&undo_dir()?, &before)?;
+        let redo = redo_dir()?;
+        if redo.exists() {
+            fs::remove_dir_all(&redo).with_context(|| format!("removing {}", redo.display()))?;
+        }
+        write_entries(&path, &data)?;
+    }
     Ok(result)
+}
+
+/// The undo or redo snapshots in `dir`, oldest first: `<n>.json`, each
+/// holding the entries as they were before one change or undo.
+fn snapshots(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut snapshots = Vec::new();
+    if dir.exists() {
+        for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let path = entry?.path();
+            if let Some(n) = path.file_stem().and_then(|s| s.to_str()?.parse().ok()) {
+                snapshots.push((n, path));
+            }
+        }
+    }
+    snapshots.sort();
+    Ok(snapshots)
+}
+
+fn push_snapshot(dir: &Path, data: &EntriesFile) -> Result<()> {
+    let snapshots = snapshots(dir)?;
+    let n = snapshots.last().map_or(0, |(n, _)| n + 1);
+    write_entries(&dir.join(format!("{n}.json")), data)?;
+    let excess = (snapshots.len() + 1).saturating_sub(UNDO_LIMIT);
+    for (_, path) in &snapshots[..excess] {
+        // Not worth failing the change over: the next push retries it.
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
+/// Puts the entries back the way they were before the last change - made by
+/// the CLI or the TUI, in this session or an earlier one - and describes
+/// what that did (see `calc::describe_restore`).
+pub fn undo() -> Result<String> {
+    restore(&undo_dir()?, &redo_dir()?, "undo")
+}
+
+/// Takes back the last `undo`, unless something has changed since.
+pub fn redo() -> Result<String> {
+    restore(&redo_dir()?, &undo_dir()?, "redo")
+}
+
+/// Replaces the entries with the newest snapshot in `from`, saving the
+/// current ones to `to` so that the opposite of `what` can restore them.
+fn restore(from: &Path, to: &Path, what: &str) -> Result<String> {
+    let path = data_path()?;
+    let _lock = lock_entries()?;
+    let Some((_, snapshot)) = snapshots(from)?.pop() else {
+        anyhow::bail!("nothing to {what}");
+    };
+    let before = read_or_init_entries(&path)?;
+    let mut after = read_or_init_entries(&snapshot)?;
+    // So that an id never names two different things.
+    after.next_id = after.next_id.max(before.next_id);
+    push_snapshot(to, &before)?;
+    write_entries(&path, &after)?;
+    fs::remove_file(&snapshot).with_context(|| format!("removing {}", snapshot.display()))?;
+    let now = Local::now();
+    Ok(calc::describe_restore(
+        &before,
+        &after,
+        now.date_naive(),
+        now.time(),
+    ))
 }

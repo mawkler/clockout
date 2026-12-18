@@ -1,6 +1,6 @@
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike, Weekday};
 
-use crate::model::{Absence, Config, GoalPeriod, TimeEntry};
+use crate::model::{Absence, Config, EntriesFile, GoalPeriod, TimeEntry};
 
 /// Minutes worked by this entry as of `now`. A closed entry (it has a
 /// stored end) always counts in full, whatever that end is - even one
@@ -33,6 +33,109 @@ pub fn format_end(end: Option<NaiveTime>) -> String {
         Some(t) => t.format("%H:%M").to_string(),
         None => "…".to_string(),
     }
+}
+
+/// "DATE[ START-END][ (REASON)]", shared by `absence add`/`list`/`edit` and
+/// `undo`.
+pub fn absence_summary(a: &Absence) -> String {
+    let range = match (a.start, a.end) {
+        (Some(s), Some(e)) => format!(" {}-{}", s.format("%H:%M"), e.format("%H:%M")),
+        _ => String::new(),
+    };
+    let tail = a
+        .reason
+        .as_deref()
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
+    format!("{}{range}{tail}", a.date)
+}
+
+/// What going from `before` to `after` did, for `storage::undo`/`redo` to
+/// report: e.g. "removed 4h on 2026-12-18 (Friday)", with time summed per
+/// day (an open block counting up to `now`, as everywhere else), or "added
+/// goal 32h/week from 2026-12-01".
+pub fn describe_restore(
+    before: &EntriesFile,
+    after: &EntriesFile,
+    today: NaiveDate,
+    now: NaiveTime,
+) -> String {
+    let (old, new) = (&before.entries[..], &after.entries[..]);
+    let mut days: Vec<NaiveDate> = old
+        .iter()
+        .filter(|e| !new.contains(e))
+        .chain(new.iter().filter(|e| !old.contains(e)))
+        .map(|e| e.date)
+        .collect();
+    days.sort();
+    days.dedup();
+    let mut lines: Vec<String> = days
+        .into_iter()
+        .map(|day| {
+            // An open block's live time would show as a few odd minutes.
+            let reopened = |from: &[TimeEntry], to: &[TimeEntry]| {
+                from.iter().any(|f| {
+                    f.date == day
+                        && f.end.is_some()
+                        && to.iter().any(|t| t.id == f.id && t.end.is_none())
+                })
+            };
+            let minutes = |entries| worked_minutes(&entries_on(entries, day), today, now);
+            let what = if reopened(old, new) {
+                "reopened block".to_string()
+            } else if reopened(new, old) {
+                "closed block".to_string()
+            } else {
+                match minutes(new) - minutes(old) {
+                    0 => "changed times".to_string(),
+                    d if d > 0 => format!("added {}", format_hm(d)),
+                    d => format!("removed {}", format_hm(-d)),
+                }
+            };
+            format!("{what} on {day} ({})", day.format("%A"))
+        })
+        .collect();
+    lines.extend(describe_changes(
+        "goal",
+        &before.goal_periods,
+        &after.goal_periods,
+        |p| p.id,
+        |p| format!("{}h/week from {}", p.weekly_goal_hours, p.effective_from),
+    ));
+    lines.extend(describe_changes(
+        "absence",
+        &before.absences,
+        &after.absences,
+        |a| a.id,
+        absence_summary,
+    ));
+    lines.join("; ")
+}
+
+/// One line per item, matched up by `id`, that going from `before` to
+/// `after` added, changed or removed.
+fn describe_changes<T: PartialEq>(
+    kind: &str,
+    before: &[T],
+    after: &[T],
+    id: fn(&T) -> u64,
+    show: fn(&T) -> String,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for a in after {
+        match before.iter().find(|b| id(b) == id(a)) {
+            None => lines.push(format!("added {kind} {}", show(a))),
+            Some(b) if b != a => lines.push(format!("changed {kind} to {}", show(a))),
+            Some(_) => {}
+        }
+    }
+    for b in before
+        .iter()
+        .filter(|b| !after.iter().any(|a| id(a) == id(b)))
+    {
+        lines.push(format!("removed {kind} {}", show(b)));
+    }
+    lines
 }
 
 /// The `goal_periods` entry that currently applies to `day`: the one with
@@ -1841,5 +1944,47 @@ mod tests {
         let t = NaiveTime::parse_from_str("12:35", "%H:%M").unwrap();
         assert_eq!(format_end(Some(t)), "12:35");
         assert_eq!(format_end(None), "…");
+    }
+
+    #[test]
+    fn describe_restore_says_what_changed_per_day() {
+        let (thu, fri) = (date(2026, 12, 17), date(2026, 12, 18));
+        let now = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
+        let describe = |old, new| {
+            let file = |entries| EntriesFile {
+                entries,
+                ..EntriesFile::default()
+            };
+            describe_restore(&file(old), &file(new), fri, now)
+        };
+        assert_eq!(
+            describe(vec![entry(1, fri, "08:00", "12:00")], vec![]),
+            "removed 4h on 2026-12-18 (Friday)"
+        );
+        assert_eq!(
+            describe(
+                vec![entry(1, fri, "13:00", "17:00")],
+                vec![open(1, fri, "13:00")]
+            ),
+            "reopened block on 2026-12-18 (Friday)"
+        );
+        assert_eq!(
+            describe(
+                vec![entry(1, fri, "08:00", "12:00")],
+                vec![entry(1, thu, "08:00", "11:30")]
+            ),
+            "added 3h30m on 2026-12-17 (Thursday); removed 4h on 2026-12-18 (Friday)"
+        );
+
+        let mut after = EntriesFile::default();
+        after.goal_periods.push(GoalPeriod {
+            id: 2,
+            effective_from: date(2026, 12, 1),
+            weekly_goal_hours: 32.0,
+        });
+        assert_eq!(
+            describe_restore(&EntriesFile::default(), &after, fri, now),
+            "added goal 32h/week from 2026-12-01"
+        );
     }
 }
