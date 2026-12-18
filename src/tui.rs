@@ -1721,7 +1721,7 @@ const WEEK_PREFIX_WIDTH: u16 = 19;
 
 /// The bar columns that get an hour gridline, with their hours: every whole
 /// hour in `window`, or every 2nd (3rd, ...) one if they'd otherwise end
-/// up under 4 columns apart - the room "┬08─" needs in the top border.
+/// up under 4 columns apart, crowding their labels in the top border.
 fn hour_marks(window: (NaiveTime, NaiveTime), bar_width: usize) -> Vec<(usize, u32)> {
     if bar_width == 0 {
         return Vec::new();
@@ -1740,10 +1740,10 @@ fn hour_marks(window: (NaiveTime, NaiveTime), bar_width: usize) -> Vec<(usize, u
         .collect()
 }
 
-/// The week diagram's top and bottom borders, joined to the `hour_marks`
-/// gridlines running between them: `title`, then a "┬08" tick and label
-/// above each gridline, and a "┴" below it. A tick that would land under
-/// the title is left out, as is a label too close to the right edge.
+/// The week diagram's top and bottom borders, framing the `hour_marks`
+/// gridlines running between them: `title`, then each gridline's hour
+/// label, ending right above it, and a "┴" joining it below. A label that
+/// would overlap the title is left out.
 fn hour_borders(
     title: &str,
     window: (NaiveTime, NaiveTime),
@@ -1761,20 +1761,16 @@ fn hour_borders(
             border,
         ));
         bottom_col = col + 1;
-        if col < top_col {
+        let label_col = col - 1;
+        if label_col < top_col {
             continue;
         }
-        let label = if c + 2 < bar_width {
-            format!("{hour:02}")
-        } else {
-            String::new()
-        };
+        top.push(Span::styled("─".repeat(label_col - top_col), border));
         top.push(Span::styled(
-            format!("{}┬", "─".repeat(col - top_col)),
-            border,
+            format!("{hour:02}"),
+            Style::default().fg(MUTED),
         ));
-        top_col = col + 1 + label.len();
-        top.push(Span::styled(label, Style::default().fg(MUTED)));
+        top_col = col + 1;
     }
     (Line::from(top), Line::from(bottom))
 }
@@ -2574,19 +2570,16 @@ mod tests {
         // 4h over a 40-column bar: 10 columns per hour. 12 would land on the
         // right border, so it's left out.
         let (top, bottom) = hour_borders(" T ", (t("08:00"), t("12:00")), WEEK_PREFIX_WIDTH + 40);
-        let (d7, d9) = (dashes(7), dashes(9));
-        assert_eq!(
-            text(&top),
-            format!(" T {}┬08{d7}┬09{d7}┬10{d7}┬11", dashes(16))
-        );
+        let (d8, d9) = (dashes(8), dashes(9));
+        assert_eq!(text(&top), format!(" T {}08{d8}09{d8}10{d8}11", dashes(15)));
         assert_eq!(text(&bottom), format!("{}┴{d9}┴{d9}┴{d9}┴", dashes(19)));
     }
 
     #[test]
     fn hour_borders_thin_out_marks_on_a_narrow_bar() {
-        // 2 columns per hour: too tight for "┬08─", so every other hour.
+        // 2 columns per hour: too tight for every label, so every other hour.
         let (top, bottom) = hour_borders(" T ", (t("08:00"), t("12:00")), WEEK_PREFIX_WIDTH + 8);
-        assert_eq!(text(&top), format!(" T {}┬08─┬10", dashes(16)));
+        assert_eq!(text(&top), format!(" T {}08──10", dashes(15)));
         assert_eq!(text(&bottom), format!("{}┴───┴", dashes(19)));
     }
 }
