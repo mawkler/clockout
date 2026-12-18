@@ -1492,8 +1492,8 @@ fn draw_week_diagram(f: &mut Frame, app: &App, area: Rect) {
     let (week_start, _) = calc::week_bounds(app.today());
     let window = day_window(&app.entries, &app.absences, week_start, Local::now().time());
     let lines = week_lines(app, week_start, window, inner_width);
-    let title = hour_title(" This week ", window, inner_width);
-    let p = Paragraph::new(lines).block(gray_block(title));
+    let (top, bottom) = hour_borders(" This week ", window, inner_width);
+    let p = Paragraph::new(lines).block(gray_block(top).title_bottom(bottom));
     f.render_widget(p, area);
 }
 
@@ -1647,6 +1647,8 @@ fn week_lines(
 ) -> Vec<Line<'static>> {
     let today = app.today();
     let now = Local::now().time();
+    let bar_width = inner_width.saturating_sub(WEEK_PREFIX_WIDTH) as usize;
+    let marks = hour_marks(window, bar_width);
 
     app.days_in_week(week_start)
         .into_iter()
@@ -1655,16 +1657,12 @@ fn week_lines(
             let total = calc::worked_minutes(&day_entries, today, now);
             let absence = calc::absence_on(&app.absences, day);
             let prefix = format!("{:<9} {:>7}  ", day.format("%A"), calc::format_hm(total));
-            let bar_width = inner_width.saturating_sub(WEEK_PREFIX_WIDTH);
-            let cells = day_bar(
-                &day_entries,
-                window,
-                bar_width as usize,
-                day,
-                today,
-                now,
-                absence,
-            );
+            let mut cells = day_bar(&day_entries, window, bar_width, day, today, now, absence);
+            for &(c, _) in &marks {
+                if cells[c] == Cell::Empty {
+                    cells[c] = Cell::Hour;
+                }
+            }
 
             // Mark the focused row on its prefix only - inverting the whole
             // line would make the bar's own colors hard to read. Dimmed
@@ -1721,34 +1719,64 @@ fn day_window(
 /// Width of `week_lines`' "Wednesday   7h30m  " prefix, before each bar.
 const WEEK_PREFIX_WIDTH: u16 = 19;
 
-/// The week diagram's top border: `title`, then each whole hour of `window`
-/// labelled above the bar column it starts in. An hour whose label would
-/// touch the title or the previous label is skipped, so a cramped bar gets
-/// every other hour (or fewer) instead.
-fn hour_title(title: &str, window: (NaiveTime, NaiveTime), inner_width: u16) -> Line<'static> {
+/// The bar columns that get an hour gridline, with their hours: every whole
+/// hour in `window`, or every 2nd (3rd, ...) one if they'd otherwise end
+/// up under 4 columns apart - the room "┬08─" needs in the top border.
+fn hour_marks(window: (NaiveTime, NaiveTime), bar_width: usize) -> Vec<(usize, u32)> {
+    if bar_width == 0 {
+        return Vec::new();
+    }
     let (start, end) = window;
     let total = (end - start).num_minutes().max(1);
-    let bar_width = inner_width.saturating_sub(WEEK_PREFIX_WIDTH) as i64;
-    let mut spans = vec![Span::raw(title.to_string())];
-    let mut next_free = title.chars().count();
-    for hour in 0..24 {
-        let offset = (NaiveTime::from_hms_opt(hour, 0, 0).unwrap() - start).num_minutes();
-        if !(0..=total).contains(&offset) {
-            continue;
-        }
-        let col = WEEK_PREFIX_WIDTH as usize + (offset * bar_width / total) as usize;
-        let label = format!("{hour:02}");
-        if col <= next_free || col + label.len() > inner_width as usize {
-            continue;
-        }
-        spans.push(Span::styled(
-            "─".repeat(col - next_free),
-            Style::default().fg(BORDER),
+    let step = (4 * total as usize).div_ceil(60 * bar_width) as u32;
+    (0..24)
+        .filter(|hour| hour % step == 0)
+        .filter_map(|hour| {
+            let offset = (NaiveTime::from_hms_opt(hour, 0, 0).unwrap() - start).num_minutes();
+            (0..total)
+                .contains(&offset)
+                .then(|| (offset as usize * bar_width / total as usize, hour))
+        })
+        .collect()
+}
+
+/// The week diagram's top and bottom borders, joined to the `hour_marks`
+/// gridlines running between them: `title`, then a "┬08" tick and label
+/// above each gridline, and a "┴" below it. A tick that would land under
+/// the title is left out, as is a label too close to the right edge.
+fn hour_borders(
+    title: &str,
+    window: (NaiveTime, NaiveTime),
+    inner_width: u16,
+) -> (Line<'static>, Line<'static>) {
+    let bar_width = inner_width.saturating_sub(WEEK_PREFIX_WIDTH) as usize;
+    let border = Style::default().fg(BORDER);
+    let mut top = vec![Span::raw(title.to_string())];
+    let mut bottom = Vec::new();
+    let (mut top_col, mut bottom_col) = (title.chars().count(), 0);
+    for (c, hour) in hour_marks(window, bar_width) {
+        let col = WEEK_PREFIX_WIDTH as usize + c;
+        bottom.push(Span::styled(
+            format!("{}┴", "─".repeat(col - bottom_col)),
+            border,
         ));
-        spans.push(Span::styled(label, Style::default().fg(MUTED)));
-        next_free = col + 2;
+        bottom_col = col + 1;
+        if col < top_col {
+            continue;
+        }
+        let label = if c + 2 < bar_width {
+            format!("{hour:02}")
+        } else {
+            String::new()
+        };
+        top.push(Span::styled(
+            format!("{}┬", "─".repeat(col - top_col)),
+            border,
+        ));
+        top_col = col + 1 + label.len();
+        top.push(Span::styled(label, Style::default().fg(MUTED)));
     }
-    Line::from(spans)
+    (Line::from(top), Line::from(bottom))
 }
 
 /// Glyphs for the trailing edge of an open block's elapsed span, ending
@@ -1764,10 +1792,12 @@ enum Cell {
     /// One of the last few columns of an open block's elapsed span. The
     /// index selects a glyph from `FADE` (higher = closer to now/fainter).
     Open(usize),
-    /// The whole day is marked absent - fills the bar instead of showing
-    /// empty dots, so it reads as "blocked off" rather than "nothing
-    /// logged yet".
+    /// The whole day is marked absent - fills the bar instead of leaving it
+    /// blank, so it reads as "blocked off" rather than "nothing logged
+    /// yet".
     Absent,
+    /// An empty column on one of `hour_marks`' gridlines.
+    Hour,
 }
 
 /// Rasterizes a day's entries across `width` columns spanning
@@ -1869,8 +1899,9 @@ fn bar_spans(cells: &[Cell]) -> Vec<Span<'static>> {
         let (ch, style) = match value {
             Cell::Worked => ('█', Style::default().fg(ACCENT)),
             Cell::Open(stage) => (FADE[stage], Style::default().fg(ACCENT)),
-            Cell::Empty => ('·', Style::default().fg(MUTED)),
+            Cell::Empty => (' ', Style::default()),
             Cell::Absent => ('▒', Style::default().fg(MUTED)),
+            Cell::Hour => ('│', Style::default().fg(BORDER)),
         };
         spans.push(Span::styled(ch.to_string().repeat(j - i), style));
         i = j;
@@ -2387,7 +2418,8 @@ fn draw_history_preview(f: &mut Frame, app: &App, area: Rect, rows: &[calc::Week
         row.week_start.format("%b %d"),
         week_end.format("%b %d")
     );
-    let p = Paragraph::new(lines).block(gray_block(hour_title(&title, window, inner_width)));
+    let (top, bottom) = hour_borders(&title, window, inner_width);
+    let p = Paragraph::new(lines).block(gray_block(top).title_bottom(bottom));
     f.render_widget(p, area);
 }
 
@@ -2533,28 +2565,28 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    #[test]
-    fn hour_title_labels_each_hour_above_its_bar_column() {
-        // 4h over a 40-column bar: 10 columns per hour. 12 would land on the
-        // right border, so it's left out.
-        let line = hour_title(" T ", (t("08:00"), t("12:00")), WEEK_PREFIX_WIDTH + 40);
-        let dashes = |n| "─".repeat(n);
-        assert_eq!(
-            text(&line),
-            format!(
-                " T {}08{}09{}10{}11",
-                dashes(16),
-                dashes(8),
-                dashes(8),
-                dashes(8)
-            )
-        );
+    fn dashes(n: usize) -> String {
+        "─".repeat(n)
     }
 
     #[test]
-    fn hour_title_skips_labels_that_would_touch() {
-        // 2 columns per hour: only every other hour fits.
-        let line = hour_title(" T ", (t("08:00"), t("12:00")), WEEK_PREFIX_WIDTH + 8);
-        assert_eq!(text(&line), format!(" T {}08──10", "─".repeat(16)));
+    fn hour_borders_mark_each_hour_above_and_below_its_bar_column() {
+        // 4h over a 40-column bar: 10 columns per hour. 12 would land on the
+        // right border, so it's left out.
+        let (top, bottom) = hour_borders(" T ", (t("08:00"), t("12:00")), WEEK_PREFIX_WIDTH + 40);
+        let (d7, d9) = (dashes(7), dashes(9));
+        assert_eq!(
+            text(&top),
+            format!(" T {}┬08{d7}┬09{d7}┬10{d7}┬11", dashes(16))
+        );
+        assert_eq!(text(&bottom), format!("{}┴{d9}┴{d9}┴{d9}┴", dashes(19)));
+    }
+
+    #[test]
+    fn hour_borders_thin_out_marks_on_a_narrow_bar() {
+        // 2 columns per hour: too tight for "┬08─", so every other hour.
+        let (top, bottom) = hour_borders(" T ", (t("08:00"), t("12:00")), WEEK_PREFIX_WIDTH + 8);
+        assert_eq!(text(&top), format!(" T {}┬08─┬10", dashes(16)));
+        assert_eq!(text(&bottom), format!("{}┴───┴", dashes(19)));
     }
 }
